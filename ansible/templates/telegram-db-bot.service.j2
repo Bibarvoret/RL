@@ -1,0 +1,17 @@
+[Unit]
+Description=Telegram PostgreSQL bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={{ bot_user }}
+Group={{ bot_user }}
+WorkingDirectory={{ bot_checkout }}/devops_bot/bot
+EnvironmentFile={{ bot_env_dir }}/bot.env
+ExecStart={{ bot_venv }}/bin/python {{ bot_checkout }}/devops_bot/bot/bot.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

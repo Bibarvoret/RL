@@ -1,0 +1,36 @@
+-- Create/update roles and database in an idempotent way.
+DO $body$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{{ db_user }}') THEN
+        EXECUTE format('CREATE ROLE {{ db_user }} LOGIN PASSWORD %L', '{{ db_user_password | replace("'", "''") }}');
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{{ repl_user }}') THEN
+        EXECUTE format('CREATE ROLE {{ repl_user }} LOGIN REPLICATION PASSWORD %L', '{{ repl_user_password | replace("'", "''") }}');
+    END IF;
+END
+$body$;
+ALTER ROLE {{ db_user }} WITH LOGIN PASSWORD '{{ db_user_password | replace("'", "''") }}';
+ALTER ROLE {{ repl_user }} WITH LOGIN REPLICATION PASSWORD '{{ repl_user_password | replace("'", "''") }}';
+GRANT pg_read_all_stats TO {{ repl_user }};
+
+SELECT format('CREATE DATABASE %I OWNER %I', '{{ db_name }}', '{{ db_user }}')
+WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = '{{ db_name }}')
+\gexec
+GRANT CONNECT ON DATABASE {{ db_name }} TO {{ db_user }}, {{ repl_user }};
+\connect {{ db_name }}
+CREATE TABLE IF NOT EXISTS emails (
+    id SERIAL PRIMARY KEY,
+    email TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS phone_numbers (
+    id SERIAL PRIMARY KEY,
+    phone_number TEXT NOT NULL UNIQUE
+);
+INSERT INTO emails (email) VALUES ('alice@example.com'), ('bob@example.com')
+ON CONFLICT (email) DO NOTHING;
+INSERT INTO phone_numbers (phone_number) VALUES ('8 900 123 45 67'), ('+7-900-765-43-21')
+ON CONFLICT (phone_number) DO NOTHING;
+GRANT USAGE ON SCHEMA public TO {{ db_user }}, {{ repl_user }};
+GRANT SELECT, INSERT ON emails, phone_numbers TO {{ db_user }};
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {{ db_user }};
+GRANT SELECT ON emails, phone_numbers TO {{ repl_user }};

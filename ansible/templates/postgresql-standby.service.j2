@@ -1,0 +1,18 @@
+[Unit]
+Description=PostgreSQL {{ pg_major }} physical standby
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+User=postgres
+Group=postgres
+Environment=PGDATA={{ ubuntu_pgdata }}
+ExecStart={{ ubuntu_pg_bin }}/postgres -D ${PGDATA}
+ExecReload=/bin/kill -HUP $MAINPID
+KillMode=mixed
+TimeoutSec=0
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

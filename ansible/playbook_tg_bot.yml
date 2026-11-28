@@ -1,0 +1,526 @@
+---
+- name: PostgreSQL Master on Alpine
+  hosts: master
+  become: true
+  gather_facts: false
+  vars_files:
+    - group_vars/vault.yml
+  pre_tasks:
+    - name: Bootstrap Alpine CA certificates and Python before Ansible modules
+      ansible.builtin.raw: |
+        set -eu
+        if ! apk update >/dev/null 2>&1; then
+          backup=/tmp/apk-repositories.ansible-backup
+          cp /etc/apk/repositories "$backup"
+          trap 'cp "$backup" /etc/apk/repositories; rm -f "$backup"' EXIT
+          sed -i 's#https://#http://#g' /etc/apk/repositories
+          apk update
+          apk add --no-cache ca-certificates ca-certificates-bundle python3
+          update-ca-certificates
+          cp "$backup" /etc/apk/repositories
+          rm -f "$backup"
+          trap - EXIT
+          apk update
+        else
+          apk add --no-cache ca-certificates-bundle python3
+        fi
+      changed_when: false
+    - name: Gather Alpine package-manager facts
+      ansible.builtin.setup:
+  tasks:
+    - name: Install PostgreSQL and OpenSSH packages
+      ansible.builtin.package:
+        name:
+          - "postgresql{{ pg_major }}"
+          - "postgresql{{ pg_major }}-client"
+          - openssh
+          - shadow
+          - acl
+        state: present
+
+    - name: Ensure PostgreSQL data and log directories exist
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: "{{ item.owner }}"
+        group: "{{ item.group }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: "{{ alpine_pg_conf_dir }}", owner: postgres, group: postgres, mode: "0750" }
+        - { path: /var/lib/postgresql, owner: postgres, group: postgres, mode: "0755" }
+        - { path: "/var/lib/postgresql/{{ pg_major }}", owner: postgres, group: postgres, mode: "0755" }
+        - { path: "{{ alpine_pgdata }}", owner: postgres, group: postgres, mode: "0700" }
+        - { path: /var/log/postgresql, owner: postgres, group: postgres, mode: "0750" }
+
+    - name: Check whether Master was initialized
+      ansible.builtin.stat:
+        path: "{{ alpine_pgdata }}/PG_VERSION"
+      register: master_pg_version
+
+    - name: Remove an incomplete, not-yet-initialized data directory
+      ansible.builtin.file:
+        path: "{{ alpine_pgdata }}"
+        state: absent
+      when: not master_pg_version.stat.exists
+
+    - name: Recreate PostgreSQL data directory with correct ownership
+      ansible.builtin.file:
+        path: "{{ alpine_pgdata }}"
+        state: directory
+        owner: postgres
+        group: postgres
+        mode: "0700"
+      when: not master_pg_version.stat.exists
+
+    - name: Initialize PostgreSQL Master on a new VM
+      ansible.builtin.command:
+        argv:
+          - initdb
+          - -D
+          - "{{ alpine_pgdata }}"
+          - --auth-local=peer
+          - --auth-host=scram-sha-256
+      become_user: postgres
+      when: not master_pg_version.stat.exists
+
+    - name: Point OpenRC PostgreSQL service to the managed data directory
+      ansible.builtin.lineinfile:
+        path: /etc/conf.d/postgresql
+        regexp: '^data_dir='
+        line: 'data_dir="{{ alpine_pgdata }}"'
+        create: true
+        mode: "0644"
+
+    - name: Install Master PostgreSQL configuration
+      ansible.builtin.template:
+        src: config-postgresql/postgresql.conf.j2
+        dest: "{{ alpine_pg_conf }}"
+        owner: postgres
+        group: postgres
+        mode: "0640"
+      notify: Restart PostgreSQL Master
+
+    - name: Install Master pg_hba.conf
+      ansible.builtin.template:
+        src: pg_hba.conf
+        dest: "{{ alpine_hba }}"
+        owner: postgres
+        group: postgres
+        mode: "0640"
+      notify: Restart PostgreSQL Master
+
+    - name: Enable PostgreSQL in OpenRC
+      ansible.builtin.command: rc-update add postgresql default
+      register: pg_rc_update
+      changed_when: "'already' not in (pg_rc_update.stdout | lower)"
+
+    - name: Start PostgreSQL Master
+      ansible.builtin.command: rc-service postgresql start
+      register: pg_start
+      changed_when: "'started' in (pg_start.stdout | lower)"
+
+    - name: Apply changed configuration now
+      ansible.builtin.meta: flush_handlers
+
+    - name: Wait for PostgreSQL Master
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 5432
+        timeout: 60
+
+    - name: Install idempotent database and role bootstrap SQL
+      ansible.builtin.template:
+        src: templates/master-bootstrap.sql.j2
+        dest: /tmp/master-bootstrap.sql
+        owner: postgres
+        group: postgres
+        mode: "0600"
+      no_log: true
+
+    - name: Create database, roles, grants, tables and test rows
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - postgres
+          - -f
+          - /tmp/master-bootstrap.sql
+      become_user: postgres
+      no_log: true
+
+    - name: Create read-only SSH user for log retrieval
+      ansible.builtin.user:
+        name: "{{ ssh_log_user }}"
+        shell: /bin/sh
+        groups: postgres
+        append: true
+        create_home: true
+
+    - name: Set SSH user's password
+      ansible.builtin.command: chpasswd
+      args:
+        stdin: "{{ ssh_log_user }}:{{ ssh_monitor_password }}"
+      no_log: true
+
+    - name: Permit password SSH login for the bot log reader
+      ansible.builtin.lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: '^#?PasswordAuthentication'
+        line: 'PasswordAuthentication yes'
+      notify: Restart sshd on Master
+
+    - name: Enable SSH service on Alpine
+      ansible.builtin.command: rc-update add sshd default
+      register: ssh_rc_update
+      changed_when: "'already' not in (ssh_rc_update.stdout | lower)"
+
+    - name: Start or restart SSH service on Alpine
+      ansible.builtin.shell: rc-service sshd restart || rc-service sshd start
+      changed_when: true
+
+  handlers:
+    - name: Restart PostgreSQL Master
+      ansible.builtin.command: rc-service postgresql restart
+      changed_when: true
+    - name: Restart sshd on Master
+      ansible.builtin.command: rc-service sshd restart
+      changed_when: true
+
+- name: PostgreSQL physical Slave on Ubuntu
+  hosts: slave
+  become: true
+  gather_facts: false
+  vars_files:
+    - group_vars/vault.yml
+  pre_tasks:
+    - name: Ensure Python exists on Ubuntu
+      ansible.builtin.raw: test -x /usr/bin/python3 || (apt-get update && apt-get install -y python3)
+      changed_when: false
+    - name: Gather Ubuntu package-manager facts
+      ansible.builtin.setup:
+  tasks:
+    - name: Install prerequisites for the official PostgreSQL repository
+      ansible.builtin.apt:
+        name:
+          - ca-certificates
+          - gpg
+          - openssh-server
+          - acl
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Ensure APT keyring directory exists
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Download official PostgreSQL repository signing key
+      ansible.builtin.get_url:
+        url: https://www.postgresql.org/media/keys/ACCC4CF8.asc
+        dest: /etc/apt/keyrings/postgresql.asc
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Dearmor PostgreSQL repository signing key
+      ansible.builtin.command:
+        argv:
+          - gpg
+          - --dearmor
+          - --yes
+          - --output
+          - /etc/apt/keyrings/postgresql.gpg
+          - /etc/apt/keyrings/postgresql.asc
+      changed_when: true
+
+    - name: Add official PostgreSQL APT repository
+      ansible.builtin.apt_repository:
+        repo: "deb [signed-by=/etc/apt/keyrings/postgresql.gpg] https://apt.postgresql.org/pub/repos/apt {{ ansible_distribution_release }}-pgdg main"
+        filename: pgdg
+        state: present
+        update_cache: true
+
+    - name: Install PostgreSQL, client and SSH server
+      ansible.builtin.apt:
+        name:
+          - "postgresql-{{ pg_major }}"
+          - "postgresql-client-{{ pg_major }}"
+          - openssh-server
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Ensure SSH log-reader account belongs to postgres group
+      ansible.builtin.user:
+        name: "{{ ssh_log_user }}"
+        shell: /bin/bash
+        groups: postgres
+        append: true
+        create_home: true
+
+    - name: Set SSH user's password on Slave
+      ansible.builtin.command: chpasswd
+      args:
+        stdin: "{{ ssh_log_user }}:{{ ssh_monitor_password }}"
+      no_log: true
+
+    - name: Permit password SSH login for the bot log reader
+      ansible.builtin.lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: '^#?PasswordAuthentication'
+        line: 'PasswordAuthentication yes'
+      notify: Restart sshd on Slave
+
+    - name: Enable and start SSH service on Ubuntu
+      ansible.builtin.service:
+        name: ssh
+        state: restarted
+        enabled: true
+
+    - name: Check whether a standby clone already exists
+      ansible.builtin.stat:
+        path: "{{ ubuntu_pgdata }}/standby.signal"
+      register: standby_signal
+
+    - name: Stop packaged PostgreSQL cluster before first clone
+      ansible.builtin.service:
+        name: postgresql
+        state: stopped
+      when: not standby_signal.stat.exists
+
+    - name: Check for the Ubuntu default PostgreSQL cluster
+      ansible.builtin.stat:
+        path: "/etc/postgresql/{{ pg_major }}/main"
+      register: ubuntu_default_cluster
+
+    - name: Remove the empty default cluster so the custom standby can use port 5432
+      ansible.builtin.command:
+        argv:
+          - pg_dropcluster
+          - --stop
+          - "{{ pg_major }}"
+          - main
+      when:
+        - not standby_signal.stat.exists
+        - ubuntu_default_cluster.stat.exists
+
+    - name: Remove incomplete old standby data before recloning
+      ansible.builtin.file:
+        path: "{{ ubuntu_pgdata }}"
+        state: absent
+      when: not standby_signal.stat.exists
+
+    - name: Create Slave data directory
+      ansible.builtin.file:
+        path: "{{ ubuntu_pgdata }}"
+        state: directory
+        owner: postgres
+        group: postgres
+        mode: "0700"
+
+    - name: Install .pgpass for physical base backup
+      ansible.builtin.template:
+        src: pgpass
+        dest: /var/lib/postgresql/.pgpass
+        owner: postgres
+        group: postgres
+        mode: "0600"
+      no_log: true
+
+    - name: Clone Master as a physical standby
+      ansible.builtin.command:
+        argv:
+          - "{{ ubuntu_pg_bin }}/pg_basebackup"
+          - -h
+          - "{{ hostvars[groups['master'][0]].ansible_host }}"
+          - -p
+          - "5432"
+          - -U
+          - "{{ repl_user }}"
+          - -D
+          - "{{ ubuntu_pgdata }}"
+          - -Fp
+          - -X
+          - stream
+          - -R
+          - -P
+      become_user: postgres
+      environment:
+        PGPASSFILE: /var/lib/postgresql/.pgpass
+      when: not standby_signal.stat.exists
+
+    - name: Configure Slave access, logging and hot standby
+      ansible.builtin.blockinfile:
+        path: "{{ ubuntu_pgdata }}/postgresql.auto.conf"
+        create: true
+        owner: postgres
+        group: postgres
+        mode: "0600"
+        marker: "# {mark} ANSIBLE MANAGED STANDBY SETTINGS"
+        block: |
+          listen_addresses = '*'
+          port = 5432
+          hot_standby = on
+          logging_collector = on
+          log_directory = '/var/log/postgresql'
+          log_filename = 'postgresql-%Y-%m-%d_%H%M%S.log'
+          log_file_mode = 0640
+          log_line_prefix = '%m [%p] %q%u@%d '
+
+    - name: Install HBA rules for bot connections to Slave
+      ansible.builtin.template:
+        src: pg_hba.conf
+        dest: "{{ ubuntu_pgdata }}/pg_hba.conf"
+        owner: postgres
+        group: postgres
+        mode: "0640"
+
+    - name: Create PostgreSQL log directory readable by postgres group
+      ansible.builtin.file:
+        path: /var/log/postgresql
+        state: directory
+        owner: postgres
+        group: postgres
+        mode: "0750"
+
+    - name: Install custom systemd service for the standby data directory
+      ansible.builtin.template:
+        src: templates/postgresql-standby.service.j2
+        dest: "/etc/systemd/system/{{ ubuntu_standby_service }}.service"
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Reload systemd
+
+    - name: Enable and start physical standby service
+      ansible.builtin.systemd:
+        name: "{{ ubuntu_standby_service }}"
+        enabled: true
+        state: started
+        daemon_reload: true
+
+    - name: Wait for Slave PostgreSQL
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 5432
+        timeout: 90
+
+  handlers:
+    - name: Restart sshd on Slave
+      ansible.builtin.service:
+        name: ssh
+        state: restarted
+    - name: Reload systemd
+      ansible.builtin.systemd:
+        daemon_reload: true
+
+- name: Install and start the Telegram bot on Debian controller
+  hosts: bot
+  become: true
+  vars_files:
+    - group_vars/vault.yml
+  tasks:
+    - name: Install bot runtime and Git
+      ansible.builtin.apt:
+        name:
+          - git
+          - python3
+          - python3-venv
+          - python3-pip
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Create dedicated bot service user
+      ansible.builtin.user:
+        name: "{{ bot_user }}"
+        system: true
+        create_home: true
+        home: /opt/telegram-db-bot
+        shell: /usr/sbin/nologin
+
+    - name: Create checkout directory
+      ansible.builtin.file:
+        path: "{{ bot_checkout }}"
+        state: directory
+        owner: "{{ bot_user }}"
+        group: "{{ bot_user }}"
+        mode: "0750"
+
+    - name: Download bot source from the ansible Git branch
+      ansible.builtin.git:
+        repo: "{{ repo_url }}"
+        dest: "{{ bot_checkout }}"
+        version: "{{ repo_branch }}"
+        force: true
+      become_user: "{{ bot_user }}"
+
+    - name: Create Python virtual environment
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -m
+          - venv
+          - "{{ bot_venv }}"
+      args:
+        creates: "{{ bot_venv }}/bin/python"
+
+    - name: Install bot Python requirements
+      ansible.builtin.pip:
+        requirements: "{{ bot_checkout }}/devops_bot/bot/requirements.txt"
+        virtualenv: "{{ bot_venv }}"
+
+    - name: Create protected bot environment directory
+      ansible.builtin.file:
+        path: "{{ bot_env_dir }}"
+        state: directory
+        owner: root
+        group: "{{ bot_user }}"
+        mode: "0750"
+
+    - name: Install bot .env from Ansible variables
+      ansible.builtin.template:
+        src: templates/bot.env.j2
+        dest: "{{ bot_env_dir }}/bot.env"
+        owner: root
+        group: "{{ bot_user }}"
+        mode: "0640"
+      no_log: true
+      notify: Restart Telegram bot
+
+    - name: Ensure bot log directory exists
+      ansible.builtin.file:
+        path: "{{ bot_checkout }}/devops_bot/bot/logs"
+        state: directory
+        owner: "{{ bot_user }}"
+        group: "{{ bot_user }}"
+        mode: "0750"
+
+    - name: Install systemd unit for Telegram bot
+      ansible.builtin.template:
+        src: templates/telegram-db-bot.service.j2
+        dest: /etc/systemd/system/telegram-db-bot.service
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart Telegram bot
+
+    - name: Enable and start Telegram bot
+      ansible.builtin.systemd:
+        name: telegram-db-bot
+        enabled: true
+        state: started
+        daemon_reload: true
+
+  handlers:
+    - name: Restart Telegram bot
+      ansible.builtin.systemd:
+        name: telegram-db-bot
+        state: restarted
+        daemon_reload: true

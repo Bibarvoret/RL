@@ -1,0 +1,15 @@
+[bot]
+debian_bot ansible_connection=local ansible_python_interpreter=/usr/bin/python3 bot_ip=192.168.59.129
+
+[master]
+alpine_master ansible_host=192.168.59.143 ansible_user=ansible
+
+[slave]
+ubuntu_slave ansible_host=192.168.59.142 ansible_user=ansible
+
+[master:vars]
+ansible_become_method=sudo
+
+[all:vars]
+ansible_become=true
+ansible_python_interpreter=/usr/bin/python3

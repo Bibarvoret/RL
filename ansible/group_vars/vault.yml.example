@@ -1,0 +1,5 @@
+telegram_bot_token: CHANGE_ME_TELEGRAM_TOKEN
+postgres_db_password: CHANGE_ME_POSTGRES_PASSWORD
+db_user_password: CHANGE_ME_DB_USER_PASSWORD
+repl_user_password: CHANGE_ME_REPLICATION_PASSWORD
+ssh_monitor_password: CHANGE_ME_SSH_PASSWORD

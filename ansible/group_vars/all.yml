@@ -1,0 +1,19 @@
+pg_major: 16
+db_name: practice_db
+db_user: db_bot
+repl_user: repl_user
+repo_url: https://github.com/Bibarvoret/RL.git
+repo_branch: ansible
+bot_checkout: /opt/telegram-db-bot/repo
+bot_venv: /opt/telegram-db-bot/venv
+bot_user: service_tgbot
+bot_env_dir: /etc/telegram-db-bot
+
+alpine_pg_conf_dir: "/etc/postgresql{{ pg_major }}"
+alpine_pgdata: "/var/lib/postgresql/{{ pg_major }}/data"
+alpine_pg_conf: "{{ alpine_pg_conf_dir }}/postgresql.conf"
+alpine_hba: "{{ alpine_pg_conf_dir }}/pg_hba.conf"
+ubuntu_pgdata: "/var/lib/postgresql/{{ pg_major }}/standby"
+ubuntu_pg_bin: "/usr/lib/postgresql/{{ pg_major }}/bin"
+ubuntu_standby_service: postgresql-standby
+ssh_log_user: service_tgbot
