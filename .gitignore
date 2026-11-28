@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+__pycache__/
+*.py[cod]
+.venv/
+logs/*
+!logs/.gitkeep
+ansible/group_vars/all.yml
+ansible/group_vars/vault.yml
+*.retry

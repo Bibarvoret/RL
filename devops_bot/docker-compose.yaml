@@ -1,0 +1,121 @@
+services:
+  master:
+    build: ./db
+    image: db_image:latest
+    container_name: pg-master
+    environment:
+      POSTGRES_DB: ${DB_DATABASE:-practice_db}
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      DB_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}
+      DB_REPL_PASSWORD: ${DB_REPL_PASSWORD:?set DB_REPL_PASSWORD in .env}
+    command:
+      - postgres
+      - -c
+      - wal_level=replica
+      - -c
+      - max_wal_senders=5
+      - -c
+      - max_replication_slots=5
+      - -c
+      - listen_addresses=*
+      - -c
+      - logging_collector=on
+      - -c
+      - log_directory=/var/log/postgresql
+      - -c
+      - log_file_mode=0644
+      - -c
+      - log_filename=postgresql-%Y-%m-%d_%H%M%S.log
+      - -c
+      - log_replication_commands=on
+      - -c
+      - log_connections=on
+      - -c
+      - log_line_prefix=%m [%p] %q%u@%d
+    volumes:
+      - master_data:/var/lib/postgresql/data
+      - master_logs:/var/log/postgresql
+    ports:
+      - "5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d ${DB_DATABASE:-practice_db}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  db-init:
+    build: ./db
+    image: db_image:latest
+    container_name: pg-db-init
+    entrypoint: ["/usr/local/bin/bootstrap-db.sh"]
+    environment:
+      DB_HOST: master
+      POSTGRES_DB: ${DB_DATABASE:-practice_db}
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      DB_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}
+      DB_REPL_PASSWORD: ${DB_REPL_PASSWORD:?set DB_REPL_PASSWORD in .env}
+    depends_on:
+      master:
+        condition: service_healthy
+    restart: "no"
+
+  replica:
+    build: ./db_repl
+    image: db_repl_image:latest
+    container_name: pg-replica
+    environment:
+      DB_HOST: master
+      DB_REPL_PASSWORD: ${DB_REPL_PASSWORD:?set DB_REPL_PASSWORD in .env}
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      PGDATA: /var/lib/postgresql/data
+    volumes:
+      - replica_data:/var/lib/postgresql/data
+      - replica_logs:/var/log/postgresql
+    depends_on:
+      master:
+        condition: service_healthy
+      db-init:
+        condition: service_completed_successfully
+    ports:
+      - "5434:5432"
+    restart: unless-stopped
+
+  bot:
+    build: ./bot
+    image: bot_image:latest
+    container_name: telegram-db-bot
+    env_file: .env
+    environment:
+      DB_HOST: master
+      DB_PORT: 5432
+      DB_USER: ${DB_USER:-db_bot}
+      DB_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}
+      DB_DATABASE: ${DB_DATABASE:-practice_db}
+      DB_REPL_HOST: replica
+      DB_REPL_PORT: 5432
+      DB_REPL_USER: ${DB_REPL_USER:-repl_user}
+      DB_REPL_PASSWORD: ${DB_REPL_PASSWORD:?set DB_REPL_PASSWORD in .env}
+      USE_LOCAL_REPL_LOGS: "true"
+      MASTER_LOG_DIR: /var/log/postgresql/master
+      REPLICA_LOG_DIR: /var/log/postgresql/replica
+    volumes:
+      - master_logs:/var/log/postgresql/master:ro
+      - replica_logs:/var/log/postgresql/replica:ro
+    depends_on:
+      master:
+        condition: service_healthy
+      db-init:
+        condition: service_completed_successfully
+      replica:
+        condition: service_started
+    restart: unless-stopped
+
+volumes:
+  master_data:
+  replica_data:
+  master_logs:
+  replica_logs:
